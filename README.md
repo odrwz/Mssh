@@ -1,17 +1,23 @@
 # mssh
 
-SSH Host & Key Manager for macOS — a single Bash script, zero dependencies.
+SSH Host & Key Manager for macOS & Linux — a single Bash script, zero dependencies.
 
 ## Features
 
 - View, add, edit, delete SSH hosts in `~/.ssh/config`
-- List and generate SSH keys (ed25519 / rsa / ecdsa)
+- List SSH keys with algorithm/fingerprint inspection and legacy key warnings
+- Generate **secure-only** SSH keys (legacy RSA / ECDSA / DSA removed):
+  - **`mldsa44-ed25519`** — Post-quantum hybrid (NIST FIPS 204 ML-DSA-44 + Ed25519, requires OpenSSH 10.6+)
+  - **`ed25519`** — Modern classical standard (universal compatibility)
+  - **`ed25519-sk`** — FIDO2 hardware security key (YubiKey, etc.)
+- Hardened private key encryption (`-a 100` bcrypt KDF rounds + interactive passphrase prompt)
 - Associate keys with hosts during creation
 
 ## Requirements
 
-- macOS (bash, ssh-keygen, awk, sed — all built-in)
+- macOS or Linux (`bash`, `ssh-keygen`, `awk`, `grep`, `sed` — built-in)
 - No Go, no Node, no pip — nothing to install
+- For post-quantum `mldsa44-ed25519` keys: **OpenSSH 10.6+** (on macOS, install via `brew install openssh`)
 
 ## Install
 
@@ -28,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/odrwz/mssh/main/mssh \
 
 **Homebrew:**
 ```bash
-brew install odrwz/tap/mssh
+brew install odrwz/mssh/mssh
 ```
 
 ## Usage

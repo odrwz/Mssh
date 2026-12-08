@@ -1,11 +1,45 @@
 #!/usr/bin/env bash
 # mssh -- SSH Host & Key Manager
-# Requirements: bash, ssh-keygen, awk, grep, sed (all macOS built-in)
+# Requirements: bash, ssh-keygen, awk, grep, sed (macOS / Linux built-in)
 # https://github.com/odrwz/mssh
 
 set -uo pipefail
 
+MSSH_VERSION="2.2.0"
 SSH_CONFIG="$HOME/.ssh/config"
+
+# --- Validation Helpers -----------------------------------------------------
+
+_is_valid_theme() {
+  case "${1:-}" in
+    default|dark|solarized|minimal|ocean|forest|sunset) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_is_uint() {
+  [[ "${1:-}" =~ ^[0-9]+$ ]]
+}
+
+_is_valid_port() {
+  _is_uint "${1:-}" && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+
+_is_safe_token() {
+  [[ -n "${1:-}" && "$1" =~ ^[A-Za-z0-9._@:-]+$ ]]
+}
+
+_is_safe_filename() {
+  [[ -n "${1:-}" && "$1" =~ ^[A-Za-z0-9._-]+$ && "$1" != "." && "$1" != ".." ]]
+}
+
+_supports_pqc_key() {
+  ssh -Q key-sig 2>/dev/null | grep -qx 'ssh-mldsa44-ed25519'
+}
+
+_supports_sk_key() {
+  ssh -Q key-sig 2>/dev/null | grep -qx 'sk-ssh-ed25519@openssh.com'
+}
 
 # --- CLI Arguments ----------------------------------------------------------
 
@@ -13,17 +47,37 @@ _parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --theme|-t)
-        _CLI_THEME="${2:-default}"
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --theme requires a theme name." >&2
+          exit 1
+        fi
+        if ! _is_valid_theme "$2"; then
+          echo "Error: Unknown theme '$2'. Available: default, dark, solarized, minimal, ocean, forest, sunset" >&2
+          exit 1
+        fi
+        _CLI_THEME="$2"
         shift 2 ;;
       --set-theme)
-        local th="${2:-default}"
-        mkdir -p "$HOME/.config/mssh"
-        echo "MSSH_THEME=\"$th\"" > "$HOME/.config/mssh/theme"
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --set-theme requires a theme name." >&2
+          exit 1
+        fi
+        local th="$2"
+        if ! _is_valid_theme "$th"; then
+          echo "Error: Unknown theme '$th'. Available: default, dark, solarized, minimal, ocean, forest, sunset" >&2
+          exit 1
+        fi
+        mkdir -p "$HOME/.config/mssh" && chmod 700 "$HOME/.config/mssh"
+        printf 'MSSH_THEME="%s"\n' "$th" > "$HOME/.config/mssh/theme"
+        chmod 600 "$HOME/.config/mssh/theme"
         echo "Default theme set to: $th"
         exit 0 ;;
       --no-color)
         NO_COLOR=1
         shift ;;
+      -v|--version)
+        echo "mssh $MSSH_VERSION"
+        exit 0 ;;
       -h|--help)
         cat <<'EOF'
 Usage: mssh [OPTIONS]
@@ -32,10 +86,16 @@ Options:
   -t, --theme <name>   Set color theme for this session
   --set-theme <name>   Set default theme permanently
   --no-color           Disable colored output
+  -v, --version        Show version
   -h, --help           Show this help message
 
 Available themes:
   default, dark, solarized, minimal, ocean, forest, sunset
+
+Supported SSH Key Types (secure only):
+  mldsa44-ed25519      Post-quantum hybrid (ML-DSA-44 + Ed25519, OpenSSH 10.6+)
+  ed25519              Modern classical standard (universal compatibility)
+  ed25519-sk           FIDO2 hardware security key (YubiKey, etc.)
 
 Examples:
   mssh                    # Launch with default theme
@@ -56,7 +116,22 @@ _parse_args "$@"
 
 _load_config() {
   local config_file="$HOME/.config/mssh/theme"
-  [[ -f "$config_file" ]] && [[ -z "${MSSH_THEME:-}" ]] && source "$config_file"
+  [[ -f "$config_file" && -z "${MSSH_THEME:-}" ]] || return 0
+  local line val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      MSSH_THEME=*)
+        val="${line#MSSH_THEME=}"
+        val="${val#\"}"
+        val="${val%\"}"
+        val="${val#\'}"
+        val="${val%\'}"
+        if _is_valid_theme "$val"; then
+          MSSH_THEME="$val"
+        fi
+        break ;;
+    esac
+  done < "$config_file"
 }
 _load_config
 
@@ -128,7 +203,7 @@ _init_colors
 
 _cecho() {
   local color="$1"; shift
-  echo "${color}$*${C_RST}"
+  printf '%s%s%s\n' "$color" "$*" "$C_RST"
 }
 
 # --- Helpers ----------------------------------------------------------------
@@ -136,26 +211,33 @@ _cecho() {
 _ensure_config() {
   mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
   [[ ! -f "$SSH_CONFIG" ]] && touch "$SSH_CONFIG" && chmod 600 "$SSH_CONFIG"
+  return 0
 }
 
 _print_host() {
   local alias=$1 hostname=$2 user=$3 port=${4:-22} idf=${5:-(none)}
-  printf "\n  ${C_BLD}Alias   :${C_RST} %s\n  ${C_BLD}Host    :${C_RST} %s\n  ${C_BLD}User    :${C_RST} %s\n  ${C_BLD}Port    :${C_RST} %s\n  ${C_BLD}Key     :${C_RST} %s\n\n"     "$alias" "$hostname" "$user" "$port" "$idf"
+  printf "\n  ${C_BLD}Alias   :${C_RST} %s\n  ${C_BLD}Host    :${C_RST} %s\n  ${C_BLD}User    :${C_RST} %s\n  ${C_BLD}Port    :${C_RST} %s\n  ${C_BLD}Key     :${C_RST} %s\n\n" \
+    "$alias" "$hostname" "$user" "$port" "$idf"
 }
+
 # --- SSH Config CRUD --------------------------------------------------------
 
 # Output: one line per host -> alias|hostname|user|port|identityfile
 list_hosts() {
-  [[ ! -f "$SSH_CONFIG" ]] && return
+  [[ ! -f "$SSH_CONFIG" ]] && return 0
   awk '
-    /^Host / && $2 != "*" {
+    /^Host[[:space:]]+/ && $2 != "*" {
       if (alias != "") print alias "|" hostname "|" user "|" (port==""?"22":port) "|" idf
       alias=$2; hostname=""; user=""; port=""; idf=""
     }
-    /^[[:space:]]+HostName /     { hostname=$2 }
-    /^[[:space:]]+User /         { user=$2 }
-    /^[[:space:]]+Port /         { port=$2 }
-    /^[[:space:]]+IdentityFile / { idf=$2 }
+    /^[[:space:]]+HostName[[:space:]]+/     { hostname=$2 }
+    /^[[:space:]]+User[[:space:]]+/         { user=$2 }
+    /^[[:space:]]+Port[[:space:]]+/         { port=$2 }
+    /^[[:space:]]+IdentityFile[[:space:]]+/ {
+      line=$0
+      sub(/^[[:space:]]+IdentityFile[[:space:]]+/, "", line)
+      idf=line
+    }
     END { if (alias != "") print alias "|" hostname "|" user "|" (port==""?"22":port) "|" idf }
   ' "$SSH_CONFIG"
 }
@@ -170,64 +252,123 @@ add_host() {
     [[ "$port" != "22" && -n "$port" ]] && printf "  Port %s\n" "$port"
     [[ -n "$idf" ]]      && printf "  IdentityFile %s\n" "$idf"
   } >> "$SSH_CONFIG"
+  chmod 600 "$SSH_CONFIG"
 }
 
 delete_host() {
   local alias=$1
-  awk -v target="Host $alias" '
-    /^Host / { skip = ($0 == target) }
+  [[ -f "$SSH_CONFIG" ]] || return 0
+  local tmpfile
+  tmpfile=$(mktemp "$HOME/.ssh/.mssh_cfg.XXXXXX") || return 1
+  chmod 600 "$tmpfile"
+  if awk -v target="$alias" '
+    /^Host[[:space:]]+/ { skip = ($2 == target && NF == 2) }
     !skip
-  ' "$SSH_CONFIG" > /tmp/_climssh_cfg && mv /tmp/_climssh_cfg "$SSH_CONFIG"
+  ' "$SSH_CONFIG" > "$tmpfile"; then
+    mv "$tmpfile" "$SSH_CONFIG"
+    chmod 600 "$SSH_CONFIG"
+  else
+    rm -f "$tmpfile"
+    return 1
+  fi
 }
 
 # --- SSH Keys ---------------------------------------------------------------
 
 list_keys() {
-  local found=0
+  local found=0 f
   for f in "$HOME/.ssh"/*; do
-    [[ -f "$f" && -f "${f}.pub" ]] && echo "$f" && found=1
+    [[ -f "$f" && -f "${f}.pub" ]] && printf '%s\n' "$f" && found=1
   done
   return $(( found == 0 ))
 }
 
+# All UI output goes to stderr; on success, prints ONLY the clean key path to stdout.
 do_generate_key() {
-  echo ""
-  _cecho "$C_HEADER" "  Key Type:"
-  _cecho "$C_ITEM" "  1) ed25519  (recommended)"
-  _cecho "$C_ITEM" "  2) rsa"
-  _cecho "$C_ITEM" "  3) ecdsa"
-  read -rp "  Select [1]: " t
-  t=${t:-1}
+  _ensure_config
 
-  local key_type bits=()
-  case $t in
-    2) key_type="rsa"
-       _cecho "$C_HEADER" "  Bits: 1) 2048  2) 3072  3) 4096"
-       read -rp "  Select [3]: " b; b=${b:-3}
-       case $b in 1) bits=(-b 2048);; 2) bits=(-b 3072);; *) bits=(-b 4096);; esac ;;
-    3) key_type="ecdsa"
-       _cecho "$C_HEADER" "  Curve: 1) 256  2) 384  3) 521"
-       read -rp "  Select [1]: " b; b=${b:-1}
-       case $b in 2) bits=(-b 384);; 3) bits=(-b 521);; *) bits=(-b 256);; esac ;;
-    *) key_type="ed25519" ;;
+  local has_pqc=0 has_sk=0 default_choice=2
+  _supports_pqc_key && has_pqc=1 && default_choice=1
+  _supports_sk_key  && has_sk=1
+
+  echo "" >&2
+  _cecho "$C_HEADER" "  Key Type (Secure Algorithms Only):" >&2
+  if [[ "$has_pqc" -eq 1 ]]; then
+    _cecho "$C_ITEM" "  1) mldsa44-ed25519  (post-quantum hybrid, recommended for OpenSSH 10.6+)" >&2
+  else
+    _cecho "$C_DIM2" "  1) mldsa44-ed25519  (post-quantum hybrid — requires OpenSSH 10.6+)" >&2
+  fi
+  if [[ "$has_pqc" -eq 1 ]]; then
+    _cecho "$C_ITEM" "  2) ed25519          (modern classical, universal compatibility)" >&2
+  else
+    _cecho "$C_ITEM" "  2) ed25519          (modern classical, recommended for current OpenSSH)" >&2
+  fi
+  if [[ "$has_sk" -eq 1 ]]; then
+    _cecho "$C_ITEM" "  3) ed25519-sk       (FIDO2 hardware security key)" >&2
+  else
+    _cecho "$C_DIM2" "  3) ed25519-sk       (FIDO2 hardware key — not supported by local OpenSSH)" >&2
+  fi
+
+  local t
+  read -rp "  Select [$default_choice]: " t
+  t=${t:-$default_choice}
+
+  local key_type
+  case "$t" in
+    1)
+      if [[ "$has_pqc" -ne 1 ]]; then
+        local ssh_ver
+        ssh_ver=$(ssh -V 2>&1 || true)
+        _cecho "$C_WARN" "  Local OpenSSH ($ssh_ver) does not support mldsa44-ed25519 yet." >&2
+        _cecho "$C_WARN" "  Upgrade to OpenSSH 10.6+ (on macOS: brew install openssh) or choose ed25519." >&2
+        return 1
+      fi
+      key_type="mldsa44-ed25519" ;;
+    2)
+      key_type="ed25519" ;;
+    3)
+      if [[ "$has_sk" -ne 1 ]]; then
+        _cecho "$C_WARN" "  Local OpenSSH does not support FIDO2 ed25519-sk keys." >&2
+        return 1
+      fi
+      key_type="ed25519-sk" ;;
+    *)
+      _cecho "$C_ERROR" "  Invalid selection." >&2
+      return 1 ;;
   esac
 
+  local comment filename
   read -rp "  Comment (optional): " comment
   read -rp "  Filename [id_${key_type}]: " filename
   filename=${filename:-id_${key_type}}
-  local filepath="$HOME/.ssh/$filename"
 
-  if [[ -f "$filepath" ]]; then
-    _cecho "$C_ERROR" "  File already exists: $filepath"
-    _cecho "$C_ERROR" "  Delete it first or choose a different name."
+  if ! _is_safe_filename "$filename"; then
+    _cecho "$C_ERROR" "  Invalid filename: use only letters, digits, '.', '_', '-' (no paths)." >&2
     return 1
   fi
 
-  local args=(-t "$key_type" -f "$filepath" -q -N "" "${bits[@]}")
+  local filepath="$HOME/.ssh/$filename"
+  if [[ -f "$filepath" || -f "${filepath}.pub" ]]; then
+    _cecho "$C_ERROR" "  File already exists: $filepath" >&2
+    _cecho "$C_ERROR" "  Delete it first or choose a different name." >&2
+    return 1
+  fi
+
+  # Use 100 bcrypt KDF rounds (-a 100); let ssh-keygen prompt securely for passphrase via TTY.
+  _cecho "$C_DIM2" "  Tip: Enter a strong passphrase to encrypt the private key (Enter twice for none)." >&2
+  local args=(-t "$key_type" -a 100 -f "$filepath")
   [[ -n "$comment" ]] && args+=(-C "$comment")
 
-  ssh-keygen "${args[@]}" && echo "  Key generated: $filepath"
-  _cecho "$C_DIM2" "$filepath"
+  if ssh-keygen "${args[@]}" >&2; then
+    chmod 600 "$filepath"
+    [[ -f "${filepath}.pub" ]] && chmod 644 "${filepath}.pub"
+    _cecho "$C_SUCCESS" "  Key generated: $filepath" >&2
+    printf '%s\n' "$filepath"
+    return 0
+  else
+    _cecho "$C_ERROR" "  Key generation failed." >&2
+    return 1
+  fi
 }
 
 # --- Menus ------------------------------------------------------------------
@@ -245,19 +386,25 @@ menu_manage_hosts() {
 
     echo ""
     _cecho "$C_HEADER" "  -- SSH Hosts ------------------------------------------"
-    local i=1
+    local i=1 row alias hostname user port idf
     for row in "${rows[@]}"; do
       IFS='|' read -r alias hostname user port idf <<< "$row"
       printf "  ${C_ITEM}%2d)${C_RST} ${C_HIGH}%-18s${C_RST} %s@%s:%s\n" "$i" "$alias" "${user:--}" "$hostname" "$port"
-      (( i++ ))
+      i=$(( i + 1 ))
     done
     _cecho "$C_ITEM" "   q) <- Back"
+    local sel
     read -rp "  Select (number/q): " sel
-    [[ -z "$sel" || "$sel" == "q" ]] && return
+    [[ -z "$sel" || "$sel" == "q" || "$sel" == "Q" ]] && return
 
-    local idx=$(( sel - 1 ))
+    if ! _is_uint "$sel"; then
+      _cecho "$C_ERROR" "  Invalid selection."
+      continue
+    fi
+    local idx=$(( 10#$sel - 1 ))
     if (( idx < 0 || idx >= ${#rows[@]} )); then
-      echo "  Invalid selection."; continue
+      _cecho "$C_ERROR" "  Invalid selection."
+      continue
     fi
 
     IFS='|' read -r alias hostname user port idf <<< "${rows[$idx]}"
@@ -270,25 +417,55 @@ menu_one_host() {
   while true; do
     _print_host "$h_alias" "$h_hostname" "$h_user" "$h_port" "$h_idf"
     _cecho "$C_ITEM" "  1) Edit   2) Delete   q) <- Back"
+    local act
     read -rp "  Action (1-2/q): " act
-    case $act in
+    case "$act" in
       1)
-        local orig_alias=$h_alias
+        local orig_alias=$h_alias v
         echo ""
-        read -rp "  Alias        [$h_alias]:    " v; h_alias=${v:-$h_alias}
-        read -rp "  HostName     [$h_hostname]: " v; h_hostname=${v:-$h_hostname}
-        read -rp "  User         [$h_user]:     " v; h_user=${v:-$h_user}
-        read -rp "  Port         [${h_port:-22}]: " v; h_port=${v:-${h_port:-22}}
-        
-        # IdentityFile 选择列表
+        read -rp "  Alias        [$h_alias]:    " v
+        if [[ -n "$v" ]]; then
+          if ! _is_safe_token "$v"; then
+            _cecho "$C_ERROR" "  Invalid alias (no spaces or special characters)."
+            continue
+          fi
+          h_alias="$v"
+        fi
+        read -rp "  HostName     [$h_hostname]: " v
+        if [[ -n "$v" ]]; then
+          if ! _is_safe_token "$v"; then
+            _cecho "$C_ERROR" "  Invalid HostName."
+            continue
+          fi
+          h_hostname="$v"
+        fi
+        read -rp "  User         [$h_user]:     " v
+        if [[ -n "$v" ]]; then
+          if ! _is_safe_token "$v"; then
+            _cecho "$C_ERROR" "  Invalid User."
+            continue
+          fi
+          h_user="$v"
+        fi
+        read -rp "  Port         [${h_port:-22}]: " v
+        if [[ -n "$v" ]]; then
+          if ! _is_valid_port "$v"; then
+            _cecho "$C_ERROR" "  Invalid Port (must be 1-65535)."
+            continue
+          fi
+          h_port="$v"
+        fi
+
+        # IdentityFile selection
         echo ""
-        _cecho "$C_HEADER" "  IdentityFile [$h_idf]:"
+        _cecho "$C_HEADER" "  IdentityFile [${h_idf:-(none)}]:"
         _cecho "$C_ITEM" "  0) Keep current"
         _cecho "$C_ITEM" "  1) Select from existing keys"
         _cecho "$C_ITEM" "  2) Clear (remove key)"
+        local idf_opt
         read -rp "  Choose [0]: " idf_opt
         idf_opt=${idf_opt:-0}
-        case $idf_opt in
+        case "$idf_opt" in
           1)
             local keys=()
             while IFS= read -r line; do
@@ -298,12 +475,13 @@ menu_one_host() {
               _cecho "$C_WARN" "  No existing keys found. Keeping current."
             else
               echo ""
-              local i=1
-              for k in "${keys[@]}"; do printf "  ${C_ITEM}%d)${C_RST} %s\n" "$i" "$k"; (( i++ )); done
+              local i=1 k
+              for k in "${keys[@]}"; do printf "  ${C_ITEM}%d)${C_RST} %s\n" "$i" "$k"; i=$(( i + 1 )); done
               _cecho "$C_ITEM" "  q) Cancel"
+              local ksel
               read -rp "  Select key: " ksel
-              if [[ "$ksel" != "q" && "$ksel" != "Q" && -n "$ksel" ]]; then
-                local idx=$(( ksel - 1 ))
+              if _is_uint "$ksel"; then
+                local idx=$(( 10#$ksel - 1 ))
                 if (( idx >= 0 && idx < ${#keys[@]} )); then
                   h_idf="${keys[$idx]}"
                 fi
@@ -311,16 +489,23 @@ menu_one_host() {
             fi ;;
           2) h_idf="" ;;
         esac
-        
-        delete_host "$orig_alias"
-        add_host "$h_alias" "$h_hostname" "$h_user" "$h_port" "$h_idf"
-        _cecho "$C_SUCCESS" "  Host updated."
+
+        if delete_host "$orig_alias"; then
+          add_host "$h_alias" "$h_hostname" "$h_user" "$h_port" "$h_idf"
+          _cecho "$C_SUCCESS" "  Host updated."
+        else
+          _cecho "$C_ERROR" "  Failed to update host."
+        fi
         return ;;
       2)
+        local confirm
         read -rp "  Delete [$h_alias]? (y/N): " confirm
         if [[ "$confirm" == [Yy] ]]; then
-          delete_host "$h_alias"
-          _cecho "$C_SUCCESS" "  Host deleted."
+          if delete_host "$h_alias"; then
+            _cecho "$C_SUCCESS" "  Host deleted."
+          else
+            _cecho "$C_ERROR" "  Failed to delete host."
+          fi
           return
         fi ;;
       q|Q|"") return ;;
@@ -330,27 +515,45 @@ menu_one_host() {
 
 menu_new_host() {
   local h_alias="" h_hostname="" h_user="" h_port="22" h_idf=""
-  
-  # 第一步：输入基本信息
+
   echo ""
   read -rp "  Alias   : " h_alias
   [[ -z "$h_alias" ]] && echo "  Cancelled." && return
+  if ! _is_safe_token "$h_alias"; then
+    _cecho "$C_ERROR" "  Invalid alias (no spaces or special characters)."
+    return
+  fi
 
   read -rp "  Host    : " h_hostname
   [[ -z "$h_hostname" ]] && echo "  Cancelled." && return
+  if ! _is_safe_token "$h_hostname"; then
+    _cecho "$C_ERROR" "  Invalid HostName."
+    return
+  fi
 
   read -rp "  User    : " h_user
-  read -rp "  Port    : " h_port; h_port=${h_port:-22}
+  if [[ -n "$h_user" ]] && ! _is_safe_token "$h_user"; then
+    _cecho "$C_ERROR" "  Invalid User."
+    return
+  fi
 
-  # 第二步：选择密钥（内联）
+  read -rp "  Port [22]: " h_port
+  h_port=${h_port:-22}
+  if ! _is_valid_port "$h_port"; then
+    _cecho "$C_ERROR" "  Invalid Port (must be 1-65535)."
+    return
+  fi
+
   echo ""
   _cecho "$C_HEADER" "  IdentityFile (SSH Key):"
   _cecho "$C_ITEM" "  1) Select Existing Key"
   _cecho "$C_ITEM" "  2) Generate New Key"
   _cecho "$C_ITEM" "  3) Skip"
-  read -rp "  Choose: " key_opt
+  local key_opt
+  read -rp "  Choose [3]: " key_opt
+  key_opt=${key_opt:-3}
 
-  case $key_opt in
+  case "$key_opt" in
     1)
       local keys=()
       while IFS= read -r line; do
@@ -360,30 +563,37 @@ menu_new_host() {
         _cecho "$C_WARN" "  No existing keys found in ~/.ssh/."
       else
         echo ""
-        local i=1
-        for k in "${keys[@]}"; do printf "  ${C_ITEM}%d)${C_RST} %s\n" "$i" "$k"; (( i++ )); done
+        local i=1 k ksel
+        for k in "${keys[@]}"; do printf "  ${C_ITEM}%d)${C_RST} %s\n" "$i" "$k"; i=$(( i + 1 )); done
         read -rp "  Select key: " ksel
-        h_idf="${keys[$(( ksel - 1 ))]:-}"
+        if _is_uint "$ksel"; then
+          local idx=$(( 10#$ksel - 1 ))
+          if (( idx >= 0 && idx < ${#keys[@]} )); then
+            h_idf="${keys[$idx]}"
+          fi
+        fi
       fi ;;
     2)
-      h_idf=$(do_generate_key | tail -1) ;;
+      local gen_path
+      if gen_path=$(do_generate_key); then
+        h_idf="$gen_path"
+      fi ;;
   esac
-  
-  # 第三步：确认/编辑循环
+
   while true; do
     _print_host "$h_alias" "$h_hostname" "$h_user" "$h_port" "$h_idf"
     _cecho "$C_ITEM" "  1) Confirm and Save"
     _cecho "$C_ITEM" "  2) Edit..."
     _cecho "$C_ITEM" "  q) Cancel"
+    local confirm_opt
     read -rp "  Choose (1-2/q): " confirm_opt
-    
-    case $confirm_opt in
+
+    case "$confirm_opt" in
       1)
         add_host "$h_alias" "$h_hostname" "$h_user" "$h_port" "$h_idf"
         _cecho "$C_SUCCESS" "  Host [$h_alias] added to ~/.ssh/config."
         return ;;
       2)
-        # 编辑字段（内联）
         echo ""
         _cecho "$C_HEADER" "  Select field to edit:"
         _cecho "$C_ITEM" "  1) Alias       [$h_alias]"
@@ -392,31 +602,40 @@ menu_new_host() {
         _cecho "$C_ITEM" "  4) Port        [$h_port]"
         _cecho "$C_ITEM" "  5) IdentityFile [${h_idf:-(none)}]"
         _cecho "$C_ITEM" "  q) Back"
+        local field v
         read -rp "  Choose: " field
-        
-        case $field in
+
+        case "$field" in
           1)
             read -rp "  Alias [$h_alias]: " v
-            h_alias=${v:-$h_alias} ;;
+            if [[ -n "$v" ]]; then
+              _is_safe_token "$v" && h_alias="$v" || _cecho "$C_ERROR" "  Invalid alias."
+            fi ;;
           2)
             read -rp "  HostName [$h_hostname]: " v
-            h_hostname=${v:-$h_hostname} ;;
+            if [[ -n "$v" ]]; then
+              _is_safe_token "$v" && h_hostname="$v" || _cecho "$C_ERROR" "  Invalid HostName."
+            fi ;;
           3)
             read -rp "  User [$h_user]: " v
-            h_user=${v:-$h_user} ;;
+            if [[ -n "$v" ]]; then
+              _is_safe_token "$v" && h_user="$v" || _cecho "$C_ERROR" "  Invalid User."
+            fi ;;
           4)
             read -rp "  Port [$h_port]: " v
-            h_port=${v:-$h_port} ;;
+            if [[ -n "$v" ]]; then
+              _is_valid_port "$v" && h_port="$v" || _cecho "$C_ERROR" "  Invalid Port (must be 1-65535)."
+            fi ;;
           5)
-            # 重新选择密钥（内联）
             echo ""
             _cecho "$C_HEADER" "  IdentityFile (SSH Key):"
             _cecho "$C_ITEM" "  1) Select Existing Key"
             _cecho "$C_ITEM" "  2) Generate New Key"
             _cecho "$C_ITEM" "  3) Clear"
             _cecho "$C_ITEM" "  4) Keep current"
+            local key_opt2
             read -rp "  Choose: " key_opt2
-            case $key_opt2 in
+            case "$key_opt2" in
               1)
                 local keys2=()
                 while IFS= read -r line; do
@@ -426,12 +645,21 @@ menu_new_host() {
                   _cecho "$C_WARN" "  No existing keys found."
                 else
                   echo ""
-                  local i=1
-                  for k in "${keys2[@]}"; do printf "  ${C_ITEM}%d)${C_RST} %s\n" "$i" "$k"; (( i++ )); done
+                  local i=1 k ksel2
+                  for k in "${keys2[@]}"; do printf "  ${C_ITEM}%d)${C_RST} %s\n" "$i" "$k"; i=$(( i + 1 )); done
                   read -rp "  Select key: " ksel2
-                  h_idf="${keys2[$(( ksel2 - 1 ))]:-}"
+                  if _is_uint "$ksel2"; then
+                    local idx2=$(( 10#$ksel2 - 1 ))
+                    if (( idx2 >= 0 && idx2 < ${#keys2[@]} )); then
+                      h_idf="${keys2[$idx2]}"
+                    fi
+                  fi
                 fi ;;
-              2) h_idf=$(do_generate_key | tail -1) ;;
+              2)
+                local gen_path2
+                if gen_path2=$(do_generate_key); then
+                  h_idf="$gen_path2"
+                fi ;;
               3) h_idf="" ;;
             esac ;;
         esac
@@ -450,8 +678,9 @@ menu_manage_keys() {
     _cecho "$C_ITEM" "  1) List Keys"
     _cecho "$C_ITEM" "  2) Generate New Key"
     _cecho "$C_ITEM" "  q) <- Back"
-    read -rp "  Select (1-3/q): " opt
-    case $opt in
+    local opt
+    read -rp "  Select (1-2/q): " opt
+    case "$opt" in
       1)
         echo ""
         local keys=()
@@ -462,13 +691,28 @@ menu_manage_keys() {
           _cecho "$C_ERROR" "  No SSH private keys found in ~/.ssh/."
         else
           _cecho "$C_HEADER" "  SSH Private Keys:"
-          for k in "${keys[@]}"; do echo "    * $k"; done
+          local k info tag
+          for k in "${keys[@]}"; do
+            info=$(ssh-keygen -lf "${k}.pub" 2>/dev/null || true)
+            tag=""
+            case "$info" in
+              *"(RSA)"*|*"(DSA)"*|*"(ECDSA)"*)
+                tag=" ${C_WARN}[legacy — consider rotating]${C_RST}" ;;
+              *"(MLDSA"*|*"ML-DSA"*)
+                tag=" ${C_SUCCESS}[post-quantum]${C_RST}" ;;
+              *"(ED25519"* )
+                tag=" ${C_SUCCESS}[modern]${C_RST}" ;;
+            esac
+            printf "    * %s%s\n" "$k" "$tag"
+            [[ -n "$info" ]] && _cecho "$C_DIM2" "      $info"
+          done
         fi ;;
-      2) do_generate_key ;;
+      2) do_generate_key >/dev/null ;;
       q|Q|"") return ;;
     esac
   done
 }
+
 # --- Entry Point ------------------------------------------------------------
 
 main() {
@@ -482,8 +726,9 @@ main() {
     _cecho "$C_ITEM" "  2) New SSH Host"
     _cecho "$C_ITEM" "  3) Manage SSH Keys"
     _cecho "$C_ITEM" "  q) Exit"
+    local opt
     read -rp "  Select (1-3/q): " opt
-    case $opt in
+    case "$opt" in
       1) menu_manage_hosts ;;
       2) menu_new_host ;;
       3) menu_manage_keys ;;
