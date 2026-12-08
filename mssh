@@ -5,8 +5,9 @@
 
 set -uo pipefail
 
-MSSH_VERSION="2.2.0"
+MSSH_VERSION="2.3.0"
 SSH_CONFIG="$HOME/.ssh/config"
+_CLI_CMD=""
 
 # --- Validation Helpers -----------------------------------------------------
 
@@ -37,8 +38,61 @@ _supports_pqc_key() {
   ssh -Q key-sig 2>/dev/null | grep -qx 'ssh-mldsa44-ed25519'
 }
 
+_supports_pqc_kex() {
+  ssh -Q kex 2>/dev/null | grep -qx 'mlkem768x25519-sha256'
+}
+
 _supports_sk_key() {
   ssh -Q key-sig 2>/dev/null | grep -qx 'sk-ssh-ed25519@openssh.com'
+}
+
+_file_perm() {
+  local p="$1"
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    stat -f '%Lp' "$p" 2>/dev/null || echo ""
+  else
+    stat -c '%a' "$p" 2>/dev/null || echo ""
+  fi
+}
+
+_print_help() {
+  cat <<'EOF'
+Usage: mssh [COMMAND] [OPTIONS]
+
+Commands:
+  (none)               Launch interactive menu
+  ls, list             List configured SSH hosts
+  keys                 List SSH keys with algorithm & security status
+  keygen               Generate a new secure SSH key
+  doctor               Check OpenSSH post-quantum readiness & permissions
+  version              Show version
+  help                 Show this help message
+
+Options:
+  -t, --theme <name>   Set color theme for this session
+  --set-theme <name>   Set default theme permanently
+  --no-color           Disable colored output
+  -v, --version        Show version
+  -h, --help           Show this help message
+
+Available themes:
+  default, dark, solarized, minimal, ocean, forest, sunset
+
+Supported SSH Key Types (secure only):
+  mldsa44-ed25519      Post-quantum hybrid (ML-DSA-44 + Ed25519, OpenSSH 10.6+)
+  ed25519              Modern classical standard (universal compatibility)
+  ed25519-sk           FIDO2 hardware security key (YubiKey, etc.)
+
+Examples:
+  mssh                    # Launch interactive menu
+  mssh ls                 # List SSH hosts
+  mssh keys               # Inspect SSH keys & flag legacy keys
+  mssh keygen             # Generate a new secure SSH key
+  mssh doctor             # Check post-quantum & security readiness
+  mssh --version          # Show version
+  mssh --theme ocean      # Use ocean theme once
+  mssh --set-theme ocean  # Make ocean the default
+EOF
 }
 
 # --- CLI Arguments ----------------------------------------------------------
@@ -75,38 +129,21 @@ _parse_args() {
       --no-color)
         NO_COLOR=1
         shift ;;
-      -v|--version)
+      -v|--version|version)
         echo "mssh $MSSH_VERSION"
         exit 0 ;;
-      -h|--help)
-        cat <<'EOF'
-Usage: mssh [OPTIONS]
-
-Options:
-  -t, --theme <name>   Set color theme for this session
-  --set-theme <name>   Set default theme permanently
-  --no-color           Disable colored output
-  -v, --version        Show version
-  -h, --help           Show this help message
-
-Available themes:
-  default, dark, solarized, minimal, ocean, forest, sunset
-
-Supported SSH Key Types (secure only):
-  mldsa44-ed25519      Post-quantum hybrid (ML-DSA-44 + Ed25519, OpenSSH 10.6+)
-  ed25519              Modern classical standard (universal compatibility)
-  ed25519-sk           FIDO2 hardware security key (YubiKey, etc.)
-
-Examples:
-  mssh                    # Launch with default theme
-  mssh --theme ocean      # Use ocean theme once
-  mssh --set-theme ocean  # Make ocean the default
-  mssh --no-color         # Disable colors once
-  MSSH_THEME=dark mssh    # Set theme via environment
-  NO_COLOR=1 mssh         # Disable colors via environment
-EOF
+      -h|--help|help)
+        _print_help
         exit 0 ;;
-      *) shift ;;
+      ls|list|keys|keygen|doctor)
+        _CLI_CMD="$1"
+        shift ;;
+      -*)
+        echo "Error: Unknown option '$1'. Run 'mssh --help' for usage." >&2
+        exit 1 ;;
+      *)
+        echo "Error: Unknown command '$1'. Run 'mssh --help' for usage." >&2
+        exit 1 ;;
     esac
   done
 }
@@ -671,6 +708,113 @@ menu_new_host() {
   done
 }
 
+cmd_list_hosts() {
+  local rows=() line
+  while IFS= read -r line; do
+    rows+=("$line")
+  done < <(list_hosts)
+  if [[ ${#rows[@]} -eq 0 ]]; then
+    _cecho "$C_WARN" "  No SSH hosts found in ~/.ssh/config."
+    return 0
+  fi
+  _cecho "$C_HEADER" "  SSH Hosts ($SSH_CONFIG):"
+  local row alias hostname user port idf
+  for row in "${rows[@]}"; do
+    IFS='|' read -r alias hostname user port idf <<< "$row"
+    printf "  ${C_HIGH}%-18s${C_RST} %s@%s:%s" "$alias" "${user:--}" "$hostname" "$port"
+    [[ -n "$idf" ]] && printf "  ${C_DIM2}(%s)${C_RST}" "$idf"
+    printf "\n"
+  done
+}
+
+cmd_list_keys() {
+  local keys=() line
+  while IFS= read -r line; do
+    keys+=("$line")
+  done < <(list_keys 2>/dev/null || true)
+  if [[ ${#keys[@]} -eq 0 ]]; then
+    _cecho "$C_WARN" "  No SSH private keys found in ~/.ssh/."
+    return 0
+  fi
+  _cecho "$C_HEADER" "  SSH Private Keys:"
+  local k info tag
+  for k in "${keys[@]}"; do
+    info=$(ssh-keygen -lf "${k}.pub" 2>/dev/null || true)
+    tag=""
+    case "$info" in
+      *"(RSA)"*|*"(DSA)"*|*"(ECDSA)"*)
+        tag=" ${C_WARN}[legacy — consider rotating]${C_RST}" ;;
+      *"(MLDSA"*|*"ML-DSA"*)
+        tag=" ${C_SUCCESS}[post-quantum]${C_RST}" ;;
+      *"(ED25519"*)
+        tag=" ${C_SUCCESS}[modern]${C_RST}" ;;
+    esac
+    printf "    * %s%s\n" "$k" "$tag"
+    [[ -n "$info" ]] && _cecho "$C_DIM2" "      $info"
+  done
+}
+
+cmd_doctor() {
+  local ssh_ver
+  ssh_ver=$(ssh -V 2>&1 || echo "unknown")
+  _cecho "$C_TITLE" "mssh $MSSH_VERSION — Security & Post-Quantum Check"
+  printf "  OpenSSH         : %s\n" "$ssh_ver"
+
+  if _supports_pqc_kex; then
+    _cecho "$C_SUCCESS" "  PQ Key Exchange : supported (mlkem768x25519-sha256)"
+  else
+    _cecho "$C_WARN" "  PQ Key Exchange : not supported (requires OpenSSH 9.9+/10.0+)"
+  fi
+
+  if _supports_pqc_key; then
+    _cecho "$C_SUCCESS" "  PQ Auth Keys    : supported (mldsa44-ed25519)"
+  else
+    _cecho "$C_WARN" "  PQ Auth Keys    : not supported (requires OpenSSH 10.6+; macOS: brew install openssh)"
+  fi
+
+  if _supports_sk_key; then
+    _cecho "$C_SUCCESS" "  FIDO2 Keys      : supported (ed25519-sk)"
+  else
+    _cecho "$C_DIM2" "  FIDO2 Keys      : not supported"
+  fi
+
+  if [[ -d "$HOME/.ssh" ]]; then
+    local dperm
+    dperm=$(_file_perm "$HOME/.ssh")
+    if [[ "$dperm" == "700" ]]; then
+      _cecho "$C_SUCCESS" "  ~/.ssh perm     : $dperm (OK)"
+    else
+      _cecho "$C_WARN" "  ~/.ssh perm     : ${dperm:-unknown} (recommended: 700)"
+    fi
+  else
+    _cecho "$C_DIM2" "  ~/.ssh          : not created yet"
+  fi
+
+  if [[ -f "$SSH_CONFIG" ]]; then
+    local cperm
+    cperm=$(_file_perm "$SSH_CONFIG")
+    if [[ "$cperm" == "600" ]]; then
+      _cecho "$C_SUCCESS" "  config perm     : $cperm (OK)"
+    else
+      _cecho "$C_WARN" "  config perm     : ${cperm:-unknown} (recommended: 600)"
+    fi
+  fi
+
+  local pq=0 mod=0 leg=0 k info
+  while IFS= read -r k; do
+    info=$(ssh-keygen -lf "${k}.pub" 2>/dev/null || true)
+    case "$info" in
+      *"(MLDSA"*|*"ML-DSA"*) pq=$(( pq + 1 )) ;;
+      *"(ED25519"*)          mod=$(( mod + 1 )) ;;
+      *"(RSA)"*|*"(DSA)"*|*"(ECDSA)"*) leg=$(( leg + 1 )) ;;
+    esac
+  done < <(list_keys 2>/dev/null || true)
+  printf "  Keys Summary    : %d post-quantum, %d modern (ed25519), %d legacy\n" "$pq" "$mod" "$leg"
+  if (( leg > 0 )); then
+    _cecho "$C_WARN" "  Tip: Run 'mssh keys' to review legacy keys and rotate them with 'mssh keygen'."
+  fi
+}
+
 menu_manage_keys() {
   while true; do
     echo ""
@@ -681,32 +825,7 @@ menu_manage_keys() {
     local opt
     read -rp "  Select (1-2/q): " opt
     case "$opt" in
-      1)
-        echo ""
-        local keys=()
-        while IFS= read -r line; do
-          keys+=("$line")
-        done < <(list_keys 2>/dev/null || true)
-        if [[ ${#keys[@]} -eq 0 ]]; then
-          _cecho "$C_ERROR" "  No SSH private keys found in ~/.ssh/."
-        else
-          _cecho "$C_HEADER" "  SSH Private Keys:"
-          local k info tag
-          for k in "${keys[@]}"; do
-            info=$(ssh-keygen -lf "${k}.pub" 2>/dev/null || true)
-            tag=""
-            case "$info" in
-              *"(RSA)"*|*"(DSA)"*|*"(ECDSA)"*)
-                tag=" ${C_WARN}[legacy — consider rotating]${C_RST}" ;;
-              *"(MLDSA"*|*"ML-DSA"*)
-                tag=" ${C_SUCCESS}[post-quantum]${C_RST}" ;;
-              *"(ED25519"* )
-                tag=" ${C_SUCCESS}[modern]${C_RST}" ;;
-            esac
-            printf "    * %s%s\n" "$k" "$tag"
-            [[ -n "$info" ]] && _cecho "$C_DIM2" "      $info"
-          done
-        fi ;;
+      1) echo ""; cmd_list_keys ;;
       2) do_generate_key >/dev/null ;;
       q|Q|"") return ;;
     esac
@@ -716,6 +835,13 @@ menu_manage_keys() {
 # --- Entry Point ------------------------------------------------------------
 
 main() {
+  case "$_CLI_CMD" in
+    ls|list) cmd_list_hosts; exit 0 ;;
+    keys)    cmd_list_keys;  exit 0 ;;
+    keygen)  do_generate_key >/dev/null; exit $? ;;
+    doctor)  cmd_doctor;     exit 0 ;;
+  esac
+
   _cecho "$C_TITLE" "╔══════════════════════════════════════╗"
   _cecho "$C_TITLE" "║    mssh -- SSH Host & Key Manager    ║"
   _cecho "$C_TITLE" "╚══════════════════════════════════════╝"

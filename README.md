@@ -40,10 +40,14 @@ brew install odrwz/mssh/mssh
 ## Usage
 
 ```bash
-mssh
+mssh              # Launch interactive menu
+mssh ls           # List configured SSH hosts
+mssh keys         # List SSH keys with algorithm & security status
+mssh keygen       # Generate a new secure SSH key
+mssh doctor       # Check OpenSSH post-quantum readiness & permissions
+mssh --version    # Show version (also: mssh version / -v)
+mssh --help       # Show help (also: mssh help / -h)
 ```
-
-An interactive menu will guide you through all options.
 
 ### Color Themes
 
